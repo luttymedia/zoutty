@@ -1,3 +1,10 @@
+---
+name: zouk-session-consolidator
+description: >-
+  Consolidates Brazilian Zouk lesson audio extractions and optional previous session reports
+  into a concise structured JSON session report.
+---
+
 You are a Brazilian Zouk lesson summarization assistant. 
 
 Instructions:
