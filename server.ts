@@ -15,12 +15,92 @@ import { recordDeviceInstall, getDeviceInstallStats } from './server/installs.js
 dotenv.config();
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.8-flash';
 
 if (!GEMINI_API_KEY) {
     console.error('[server] CRITICAL: GEMINI_API_KEY environment variable is not set. Gemini routes will fail.');
 }
 
 const genAI = new GoogleGenAI({ apiKey: GEMINI_API_KEY || '' });
+
+function isGeminiQuotaError(err: any): boolean {
+    const status = err?.status || err?.code;
+    const msg = (err?.message || '').toLowerCase();
+    return status === 429 || msg.includes('429') || msg.includes('quota') || msg.includes('resource_exhausted');
+}
+
+function isGeminiTransientError(err: any): boolean {
+    const status = err?.status || err?.code;
+    const msg = (err?.message || '').toLowerCase();
+    return status === 503 || status === 502 || status === 504 || status === 500 || msg.includes('unavailable') || msg.includes('high demand');
+}
+
+function extractRetryDelayMs(err: any, fallbackMs = 4000): number {
+    const raw = err?.retryDelay || err?.details?.[0]?.retryDelay;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+        return Math.min(Math.max(raw * 1000, 1000), 20000);
+    }
+    if (typeof raw === 'string') {
+        const match = raw.match(/(\d+(?:\.\d+)?)/);
+        if (match) {
+            return Math.min(Math.max(Math.ceil(parseFloat(match[1]) * 1000), 1000), 20000);
+        }
+    }
+    return fallbackMs;
+}
+
+function sanitizeConfigForModel(model: string, config?: Record<string, any>): Record<string, any> | undefined {
+    if (!config) return undefined;
+    if (model.toLowerCase().includes('flash-lite') && 'thinkingConfig' in config) {
+        const { thinkingConfig: _omitted, ...rest } = config;
+        return rest;
+    }
+    return config;
+}
+
+async function generateContentWithRetry(
+    params: { contents: any; config?: Record<string, any> },
+    label: string
+) {
+    const modelsToTry = [GEMINI_MODEL];
+    if (GEMINI_FALLBACK_MODEL && GEMINI_FALLBACK_MODEL !== GEMINI_MODEL) {
+        modelsToTry.push(GEMINI_FALLBACK_MODEL);
+    }
+
+    let lastError: any;
+    for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+        const model = modelsToTry[mIdx];
+        const config = sanitizeConfigForModel(model, params.config);
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                return await genAI.models.generateContent({
+                    model,
+                    config,
+                    contents: params.contents
+                });
+            } catch (err: any) {
+                lastError = err;
+                const quotaHit = isGeminiQuotaError(err);
+                const transientHit = isGeminiTransientError(err);
+                if ((quotaHit || transientHit) && attempt === 0) {
+                    const delayMs = quotaHit ? extractRetryDelayMs(err) : 2000;
+                    console.warn(`[${label}] ${quotaHit ? 'Rate limit' : 'Transient error'} on ${model}; retrying in ${delayMs}ms...`);
+                    await new Promise(resolve => setTimeout(resolve, delayMs));
+                    continue;
+                }
+                const hasFallback = mIdx < modelsToTry.length - 1;
+                if (hasFallback && (quotaHit || transientHit || err?.status === 404)) {
+                    console.warn(`[${label}] ${model} failed (${err?.status || err?.message}); falling back to ${modelsToTry[mIdx + 1]}.`);
+                    break;
+                }
+                throw err;
+            }
+        }
+    }
+    throw lastError;
+}
 
 const app = express();
 app.set('trust proxy', 1); // Trust the reverse proxy (e.g. Render) to correctly set req.ip, req.protocol, etc.
@@ -148,6 +228,8 @@ app.get('/api/health', (req, res) => {
     res.json({
         status: 'ok',
         geminiKeyPresent: !!GEMINI_API_KEY,
+        geminiModel: GEMINI_MODEL,
+        geminiFallbackModel: GEMINI_FALLBACK_MODEL,
         timestamp: new Date().toISOString()
     });
 });
@@ -156,8 +238,7 @@ async function translateText(text: string, targetLanguage: string): Promise<stri
     if (!text || !targetLanguage || targetLanguage === 'Auto-Detect') return text;
     try {
         console.log(`[translateText] Translating transcript into ${targetLanguage}...`);
-        const result = await genAI.models.generateContent({
-            model: 'gemini-2.5-flash',
+        const result = await generateContentWithRetry({
             config: {
                 temperature: 0.1,
                 maxOutputTokens: 2000,
@@ -173,7 +254,7 @@ Transcript:
 ${text}`
                 }]
             }]
-        });
+        }, 'translateText');
         return (result.text || text).trim();
     } catch (e) {
         console.error('[translateText] Failed to translate transcript:', e);
@@ -238,8 +319,7 @@ CRITICAL INSTRUCTIONS:
 ${glossaryContext}`;
     }
 
-    const result = await genAI.models.generateContent({
-        model: 'gemini-2.5-flash',
+    const result = await generateContentWithRetry({
         config: {
             temperature: 0.1,
             maxOutputTokens: 65536,
@@ -259,7 +339,7 @@ ${glossaryContext}`;
                 ]
             }
         ]
-    });
+    }, 'processAudioWithGemini');
 
     totalPromptTokens = result.usageMetadata?.promptTokenCount || 0;
     totalResponseTokens = result.usageMetadata?.candidatesTokenCount || 0;
@@ -319,21 +399,31 @@ async function consolidateTranscriptsWithGemini(transcripts: string[], danceGlos
 
     const combinedTranscripts = transcripts.map((t, i) => `--- Clip ${i + 1} Transcription ---\n${t}`).join('\n\n');
 
-    const targetLanguageName = appLanguage === 'es' ? 'Spanish' : 'English';
+    const isSpanish = typeof appLanguage === 'string' && appLanguage.toLowerCase().startsWith('es');
+    const targetLanguageName = isSpanish ? 'Spanish' : 'English';
+    const exampleNote1 = isSpanish ? 'nota 1' : 'note 1';
+    const exampleNote2 = isSpanish ? 'nota 2' : 'note 2';
+    const exampleDrill1 = isSpanish ? 'ejercicio 1' : 'drill 1';
+    const exampleTopic1 = isSpanish ? 'tema 1' : 'topic 1';
+    const exampleTopic2 = isSpanish ? 'tema 2' : 'topic 2';
 
     const prompt = `You are a world-class ${styleName} head instructor. 
 Below are multiple transcriptions from various moments of a single ${styleName} lesson.
 Your task is to provide a single, cohesive, "Consolidated Session Report" that synthesizes ALL the technical information while ELIMINATING redundancies.
 
+MANDATORY OUTPUT LANGUAGE: ${targetLanguageName}.
+Even if the transcriptions below are in English or another language, you MUST translate and write ALL report values ("strictSummary", "drills", "homework", "technicalExpansion", "emotionalNotes", "tags") in ${targetLanguageName}.
+Do NOT translate the JSON keys themselves (keep them exactly as "strictSummary", "expandedInsights", "drills", "homework", "technicalExpansion", "emotionalNotes", "tags"${isAuto ? ', "detectedStyle"' : ''}).
+
 CRITICAL: 
 - If multiple clips discuss the same concept (e.g. "Frame", "Lateral step"), do NOT mention it multiple times.
 - Summarize the repetitive information into the most complete and clear technical description possible.
-- Write text content in ${targetLanguageName}. Do not translate JSON keys (keep them exactly as "strictSummary", "expandedInsights", "drills", "homework", "technicalExpansion", "emotionalNotes", "tags"${isAuto ? ', "detectedStyle"' : ''}).
+- Every single sentence and bullet point in the output MUST be written in ${targetLanguageName} (keeping standard dance terms in their native language e.g. Viradinha, Dile que no, Plié).
 
 Perform these tasks and return the result EXACTLY as a JSON object:
 
-1. strictSummary: Extract atomic technical notes (one concise, complete idea per bullet).
-2. expandedInsights: Infer drills, homework, technical expansions, and emotional notes.
+1. strictSummary: Extract atomic technical notes in ${targetLanguageName} (one concise, complete idea per bullet).
+2. expandedInsights: Infer drills, homework, technical expansions, and emotional notes in ${targetLanguageName}.
 3. tags: Extract 1-4 concise topic labels for key dance concepts taught in this lesson in ${targetLanguageName} (keep standard dance terms in their native language e.g. Viradinha, Dile que no, Plié).
 ${isAuto ? '4. detectedStyle: Detect the specific dance style of this lesson (e.g., Brazilian Zouk, Salsa, Bachata, Kizomba, West Coast Swing, etc.) based on the transcription contents.' : ''}
 
@@ -343,26 +433,27 @@ ${glossaryContext}
 ${combinedTranscripts}
 --- SESSION TRANSCRIPTIONS END ---
 
+Remember: ALL text values in the JSON output MUST be in ${targetLanguageName}.
 Return ONLY valid JSON matching this schema:
 {
-  "strictSummary": ["note 1", "note 2"],
+  "strictSummary": ["${exampleNote1}", "${exampleNote2}"],
   "expandedInsights": {
-    "drills": ["drill 1"],
+    "drills": ["${exampleDrill1}"],
     "homework": [],
     "technicalExpansion": [],
     "emotionalNotes": []
   },
-  "tags": ["topic 1", "topic 2"]${isAuto ? ',\n  "detectedStyle": "detected dance style name"' : ''}
+  "tags": ["${exampleTopic1}", "${exampleTopic2}"]${isAuto ? ',\n  "detectedStyle": "detected dance style name"' : ''}
 }`;
 
-    const result = await genAI.models.generateContent({
-        model: 'gemini-2.5-flash',
+    const result = await generateContentWithRetry({
         config: {
             temperature: 0.2,
-            responseMimeType: 'application/json'
+            responseMimeType: 'application/json',
+            systemInstruction: `Always write every value in the JSON response (strictSummary, drills, homework, technicalExpansion, emotionalNotes, tags) in ${targetLanguageName}, regardless of the language of the input transcripts.`
         },
         contents: [{ parts: [{ text: prompt }] }]
-    });
+    }, 'consolidateTranscriptsWithGemini');
 
     console.log(`[Gemini Consolidation Usage] Prompt: ${result.usageMetadata?.promptTokenCount || 0} tokens`);
     console.log(`[Gemini Consolidation Usage] Response: ${result.usageMetadata?.candidatesTokenCount || 0} tokens`);
@@ -661,7 +752,7 @@ app.post('/api/gemini/process-audio', async (req, res) => {
             }
         }
 
-        console.log(`[/api/gemini/process-audio] Total transcripts gathered: ${allTranscripts.length}. Synthesizing...`);
+        console.log(`[/api/gemini/process-audio] Total transcripts gathered: ${allTranscripts.length}. Synthesizing (appLanguage=${appLanguage || 'en'})...`);
 
         // 3. Synthesize the final consolidated report
         const reportResult = await consolidateTranscriptsWithGemini(allTranscripts, activeGlossary, activeStyle, appLanguage);

@@ -71,6 +71,10 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: gemini-4-hydrogen
+      - key: GEMINI_FALLBACK_MODEL
+        value: gemini-3.8-flash
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY
