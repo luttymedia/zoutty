@@ -1,0 +1,75 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Runs daily at 09:00 UTC to satisfy Supabase's rolling 7-day activity threshold
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send daily database activity burst to Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          URL="${SUPABASE_URL:-https://upnhvtizbrznwzylfexm.supabase.co}"
+          KEY="${SUPABASE_ANON_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVwbmh2dGl6YnJ6bnd6eWxmZXhtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE4NTc0MjMsImV4cCI6MjA5NzQzMzQyM30.FtDYKJnAyDnAq-Lkic1sSd94dmON3aXLOlpGQx18nJ0}"
+
+          check_status() {
+            local label="$1"
+            local status="$2"
+            echo "${label} -> HTTP ${status}"
+            cat /tmp/resp.txt
+            echo ""
+            if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+              echo "Request failed: ${label}"
+              exit 1
+            fi
+          }
+
+          # 1. Upsert keep_alive (write)
+          NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X POST "${URL}/rest/v1/keep_alive" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: resolution=merge-duplicates,return=representation" \
+            -d "{\"id\":1,\"last_ping\":\"${NOW}\"}")
+          check_status "POST keep_alive #1" "$STATUS"
+
+          # 2. Read keep_alive
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X GET "${URL}/rest/v1/keep_alive?select=*" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}")
+          check_status "GET keep_alive" "$STATUS"
+
+          # 3. Lightweight reads across app tables
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X GET "${URL}/rest/v1/sessions?select=id&limit=1" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}")
+          check_status "GET sessions" "$STATUS"
+
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X GET "${URL}/rest/v1/audios?select=id&limit=1" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}")
+          check_status "GET audios" "$STATUS"
+
+          # 4. Second write after a brief pause
+          sleep 2
+          NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X POST "${URL}/rest/v1/keep_alive" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: resolution=merge-duplicates,return=representation" \
+            -d "{\"id\":1,\"last_ping\":\"${NOW}\"}")
+          check_status "POST keep_alive #2" "$STATUS"
